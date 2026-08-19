@@ -73,8 +73,7 @@ jobs:
             docker rm flask-app || true
             docker run -d --name flask-app -p 5000:5000 --restart always $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG
             sleep 5
-            # Health check deployment verification gate
-            curl -f http://127.0.0.1:5000/health || (echo "Health check failed! Rolling back..." && exit 1)
+            curl -f http://127.0.0.1:5000/health || (echo "Health check failed!" && exit 1)
 
       - name: Determine Failed Step
         if: failure()
@@ -88,7 +87,7 @@ jobs:
 
       - name: Send Success Email
         if: success()
-        uses: dawidd6/action-send-mail@v3
+        uses: dawidd6/action-send-mail@v4
         with:
           server_address: ${{ secrets.MAIL_SERVER }}
           server_port: ${{ secrets.MAIL_PORT }}
@@ -109,7 +108,7 @@ jobs:
 
       - name: Send Failure Email
         if: failure()
-        uses: dawidd6/action-send-mail@v3
+        uses: dawidd6/action-send-mail@v4
         with:
           server_address: ${{ secrets.MAIL_SERVER }}
           server_port: ${{ secrets.MAIL_PORT }}
