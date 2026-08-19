@@ -1,0 +1,128 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+
+env:
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        id: step_checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        id: step_setup_python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        id: step_install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Unit Tests (pytest)
+        id: step_test
+        run: |
+          pytest test_app.py -v
+
+      - name: Configure AWS Credentials
+        id: step_aws_auth
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and Push Docker Image
+        id: step_build_push
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPO: ${{ secrets.ECR_REPOSITORY }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPO:latest .
+          docker push $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPO:latest
+
+      - name: Deploy to EC2 & Verify Health Check
+        id: step_deploy
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPO: ${{ secrets.ECR_REPOSITORY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: ECR_REGISTRY,ECR_REPO,IMAGE_TAG,AWS_REGION
+          script: |
+            aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
+            docker pull $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG
+            docker stop flask-app || true
+            docker rm flask-app || true
+            docker run -d --name flask-app -p 5000:5000 --restart always $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG
+            sleep 5
+            # Health check deployment verification gate
+            curl -f http://127.0.0.1:5000/health || (echo "Health check failed! Rolling back..." && exit 1)
+
+      - name: Determine Failed Step
+        if: failure()
+        run: |
+          if [ "${{ steps.step_checkout.outcome }}" == "failure" ]; then echo "FAILED_STEP=Checkout" >> $GITHUB_ENV;
+          elif [ "${{ steps.step_install.outcome }}" == "failure" ]; then echo "FAILED_STEP=Install Dependencies" >> $GITHUB_ENV;
+          elif [ "${{ steps.step_test.outcome }}" == "failure" ]; then echo "FAILED_STEP=Unit Testing (pytest)" >> $GITHUB_ENV;
+          elif [ "${{ steps.step_aws_auth.outcome }}" == "failure" ] || [ "${{ steps.login-ecr.outcome }}" == "failure" ] || [ "${{ steps.step_build_push.outcome }}" == "failure" ]; then echo "FAILED_STEP=Docker Build & Push to ECR" >> $GITHUB_ENV;
+          elif [ "${{ steps.step_deploy.outcome }}" == "failure" ]; then echo "FAILED_STEP=EC2 Deployment & Health Check" >> $GITHUB_ENV;
+          else echo "FAILED_STEP=Unknown Step" >> $GITHUB_ENV; fi
+
+      - name: Send Success Email
+        if: success()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.MAIL_SERVER }}
+          server_port: ${{ secrets.MAIL_PORT }}
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          subject: "[SUCCESS] Pipeline Run Passed - Commit ${{ github.sha }}"
+          to: ${{ secrets.NOTIFICATION_EMAIL }}
+          from: ${{ secrets.MAIL_USERNAME }}
+          body: |
+            Pipeline deployment completed successfully!
+            
+            - Status: SUCCESS
+            - Branch: ${{ github.ref_name }}
+            - Commit SHA: ${{ github.sha }}
+            - Docker Image Tag: ${{ env.IMAGE_TAG }}
+            - Target EC2 Host: ${{ secrets.EC2_HOST }}
+            - Run URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: Send Failure Email
+        if: failure()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.MAIL_SERVER }}
+          server_port: ${{ secrets.MAIL_PORT }}
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          subject: "[FAILURE] Pipeline Failed at Stage: ${{ env.FAILED_STEP }}"
+          to: ${{ secrets.NOTIFICATION_EMAIL }}
+          from: ${{ secrets.MAIL_USERNAME }}
+          body: |
+            Pipeline run encountered an error and halted.
+            
+            - Status: FAILED
+            - Failed Stage: ${{ env.FAILED_STEP }}
+            - Branch: ${{ github.ref_name }}
+            - Commit SHA: ${{ github.sha }}
+            - Run Logs URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
